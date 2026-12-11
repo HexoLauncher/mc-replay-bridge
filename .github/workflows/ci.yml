@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+            25
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build all 12 Minecraft versions
+        run: |
+          chmod +x gradlew
+          ./gradlew build -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Verify built jars
+        run: node scripts/check-jars.mjs
+      - name: Check version
+        run: node scripts/check-version.mjs
+      - name: Check tag matches version
+        if: github.ref_type == 'tag'
+        run: node scripts/check-version.mjs "${{ github.ref_name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mc-replay-bridge-jars
+          path: |
+            versions/*/build/libs/*.jar
+            !versions/*/build/libs/*-sources.jar
+            !versions/*/build/libs/*-dev.jar
+          retention-days: 14
+          if-no-files-found: error
