@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - release  # TEMP dry-run trigger, remove before merge
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Check version matches tag
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: node scripts/check-version.mjs "$GITHUB_REF_NAME"
+      - name: Check version (dry run)
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+        run: node scripts/check-version.mjs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+            25
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build all 12 Minecraft versions
+        run: |
+          chmod +x gradlew
+          ./gradlew build -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64
+      - name: Verify built jars
+        run: node scripts/check-jars.mjs
+      - name: Generate release manifest
+        run: node scripts/make-manifest.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mc-replay-bridge-release
+          path: |
+            build/release/MANIFEST.json
+            build/release/mc-replay-client-bridge-*.jar
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mc-replay-bridge-release
+          path: release-files
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          jars=(release-files/mc-replay-client-bridge-*.jar)
+          test "${#jars[@]}" -eq 12
+          test -f release-files/MANIFEST.json
+          gh release create "$GITHUB_REF_NAME" "${jars[@]}" release-files/MANIFEST.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag

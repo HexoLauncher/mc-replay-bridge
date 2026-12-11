@@ -32,6 +32,8 @@ import java.util.function.Supplier;
  * HTTP threads only wait on futures.
  */
 public final class Bridge {
+    /** Bridge<->host HTTP contract version; bump only on incompatible API changes. */
+    public static final int API_VERSION = 1;
     public static org.joml.Matrix4f depthProjection;
     public static boolean depthPending() { return pending != null && pending.request.depth(); }
 
@@ -118,6 +120,7 @@ public final class Bridge {
             Minecraft mc = Minecraft.getInstance();
             JsonObject json = new JsonObject();
             json.addProperty("ok", true);
+            json.addProperty("api_version", API_VERSION);
             json.addProperty("minecraft", FabricLoader.getInstance().getModContainer("minecraft")
                     .map(m -> m.getMetadata().getVersion().getFriendlyString()).orElse(null));
             // Lets the editor check which recordings this client can play.

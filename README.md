@@ -18,6 +18,9 @@ Gradle runs on Java 25 and fetches the 17/21/25 toolchains itself.
 ./gradlew :26.3:build      # one version
 ```
 
+## HTTP API
+
+`GET /status` includes `api_version` (currently `1`), the bridge–host HTTP contract version.
 
 ## License
 
