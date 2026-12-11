@@ -1,0 +1,20 @@
+build/
+.gradle/
+*.log
+run/
+.idea/
+*.iml
+out/
+versions/*/build/
+hs_err_pid*.log
+
+# IDE output (VS Code / Eclipse Java language server compiles into bin/)
+bin/
+.vscode/
+.project
+.classpath
+.settings/
+.factorypath
+
+# Tooling not part of this project
+/.github/modernize/

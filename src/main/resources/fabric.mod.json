@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "mc_replay_bridge",
+  "version": "${version}",
+  "name": "MC Replay Client Bridge",
+  "description": "Localhost control API that lets the replay editor drive replay playback (Replay Mod or Flashback) and capture frames.",
+  "license": "GPL-3.0-only",
+  "contact": {
+    "sources": "https://github.com/HexoLauncher/mc-replay-bridge"
+  },
+  "environment": "client",
+  "entrypoints": { "client": ["dev.mcreplay.bridge.BridgeMod"] },
+  "mixins": ["mc_replay_bridge.mixins.json"],
+  "depends": { "fabricloader": ">=0.14", "minecraft": "${minecraft}", "${replay}": "*" }
+}
