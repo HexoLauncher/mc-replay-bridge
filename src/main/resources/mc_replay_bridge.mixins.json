@@ -4,6 +4,7 @@
   "compatibilityLevel": "JAVA_${java}",
   "client": ["MinecraftMixin", "FovMixin", "FogRendererMixin", "EntityRenderDispatcherMixin", "DepthMixin", "DepthProjectionMixin", "DepthReadbackMixin",
     "MaskChunkCacheMixin", "MaskClientLevelMixin", "MaskLevelChunkMixin", "MaskPacketListenerMixin",
-    "ExportGameRendererMixin", "FlashbackExportMixin", "ReplayModExportMixin"],
+    "ExportGameRendererMixin", "FlashbackExportMixin", "ReplayModExportMixin",
+    "ReplayModZlibMixin", "ReplayModCacheMixin", "ReplayModAnalysisMixin"],
   "injectors": { "defaultRequire": 1 }
 }
