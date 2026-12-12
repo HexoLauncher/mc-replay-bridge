@@ -9,6 +9,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(Minecraft.class)
 abstract class MinecraftMixin {
+    //? if >=26.2 && <26.3 {
+    /*@org.spongepowered.asm.mixin.injection.Redirect(method = "<init>", at = @At(value = "INVOKE",
+            target = "Lorg/lwjgl/glfw/GLFW;glfwShowWindow(J)V"))
+    private void mcReplayBridge$showWindow(long window) {
+        if (!dev.mcreplay.bridge.BridgeMod.hidden()) org.lwjgl.glfw.GLFW.glfwShowWindow(window);
+    }
+    *///?}
+
     /** The main render target holds the finished frame (HUD hidden) just before presenting. */
     //? if >=26.3 {
     /*@Inject(method = "renderFrame", at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/commands/CommandEncoder;submit()V"))

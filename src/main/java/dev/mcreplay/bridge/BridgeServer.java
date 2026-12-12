@@ -30,7 +30,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  *   <li>{@code POST /frame {"replay_ms", "position":[x,y,z], "forward":[x,y,z], "roll_deg", "fov_deg", "width", "height"}}
  *       returns {@code image/bmp}; timings are in {@code X-Bridge-*} headers. Optional
  *       {@code "render_distance"} (chunks), {@code "fog"} (false removes terrain fog, also a shader pack's) and
- *       {@code "shaders"} (Iris shader pack on or off) persist.</li>
+ *       {@code "shaders"} (Iris shader pack on or off) and {@code "shader_pack"} (a name from
+ *       status) persist. An unknown shader pack returns 400.</li>
  *   <li>{@code GET /palette} block-state colour table for the editor's terrain map ({@link BlockPalette}).</li>
  * </ul>
  */
@@ -160,7 +161,12 @@ final class BridgeServer {
             case "POST /quick" -> Response.json(200, Bridge.quickMode(!request.has("enabled") || request.get("enabled").getAsBoolean()));
             case "POST /frame" -> {
                 long started = System.nanoTime();
-                Bridge.Frame frame = Bridge.frame(FrameRequest.parse(request));
+                Bridge.Frame frame;
+                try {
+                    frame = Bridge.frame(FrameRequest.parse(request));
+                } catch (IllegalArgumentException e) {
+                    yield requestError(400, e.getMessage());
+                }
                 long encodeStarted = System.nanoTime();
                 byte[] bmp = Bmp.encode(frame);
                 double encodeMs = (System.nanoTime() - encodeStarted) / 1e6;

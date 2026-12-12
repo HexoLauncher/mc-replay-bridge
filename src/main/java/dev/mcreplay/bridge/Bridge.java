@@ -115,7 +115,13 @@ public final class Bridge {
         if (request.endMs() > replay.durationMs()) {
             throw new IllegalArgumentException("end_ms exceeds the open replay duration");
         }
-        return replay.prepareExport(request);
+        Shaders.validatePack(request.shaderPack());
+        Export.Plan plan = replay.prepareExport(request);
+        if (request.shaderPack() == null) return plan;
+        return (output, job) -> {
+            Shaders.applySettings(request.shaderPack(), null, request.shaders());
+            return plan.render(output, job);
+        };
     }
 
     // ---------------------------------------------------------------- HTTP side
@@ -348,6 +354,7 @@ public final class Bridge {
 
     private static Capture begin(FrameRequest request) {
         Minecraft mc = Minecraft.getInstance();
+        Shaders.validatePack(request.shaderPack());
         configure();
         ReplayBackend replay = backend();
         if (!replay.isOpen() || mc.level == null) throw new IllegalStateException("no replay open; POST /open first");
@@ -373,9 +380,7 @@ public final class Bridge {
         if (request.fog() != null) fogEnabled = request.fog();
         boolean reloaded = false;
         if (Shaders.available()) {
-            // Fog options first, so switching shaders on loads them in the same reload.
-            if (request.fog() != null) reloaded |= Shaders.setFog(request.fog()) && Shaders.inUse();
-            if (request.shaders() != null) reloaded |= Shaders.setEnabled(request.shaders());
+            reloaded = Shaders.applySettings(request.shaderPack(), request.fog(), request.shaders());
         }
         if (reloaded) {
             // A new pipeline: chunk meshes and shadow maps are rebuilt.
@@ -430,7 +435,7 @@ public final class Bridge {
 
     /** Called right before the frame is presented (see MinecraftMixin). */
     public static void onFrameRendered(Minecraft mc) {
-        hideWindowIfConfigured(mc);
+        keepWindowHidden(mc);
         muteMusicOnce(mc);
         Capture capture = pending;
         Mask.updateTime(maskTime());
@@ -643,25 +648,27 @@ public final class Bridge {
         mc.getMusicManager().stopPlaying();
     }
 
-    private static boolean windowChecked;
+    /** Re-hide a preview window if the renderer or another mod made it visible. */
+    private static void keepWindowHidden(Minecraft mc) {
+        if (!BridgeMod.hidden()) return;
+        long handle = window(mc);
+        //? if >=26.3 {
+        /*if ((SDLVideo.SDL_GetWindowFlags(handle) & SDLVideo.SDL_WINDOW_HIDDEN) == 0) {
+            SDLVideo.SDL_HideWindow(handle);
+        }
+        *///?} else {
+        if (GLFW.glfwGetWindowAttrib(handle, GLFW.GLFW_VISIBLE) == GLFW.GLFW_TRUE) {
+            GLFW.glfwHideWindow(handle);
+        }
+        //?}
+    }
 
-    /** The GLFW window handle. */
+    /** The native window handle. */
     private static long window(Minecraft mc) {
         //? if >=1.21.9 {
         /*return mc.getWindow().handle();
         *///?} else {
         return mc.getWindow().getWindow();
-        //?}
-    }
-
-    /** Hide the game window from the first frame when configured (it is embedded elsewhere). */
-    private static void hideWindowIfConfigured(Minecraft mc) {
-        if (windowChecked) return;
-        windowChecked = true;
-        //? if >=26.3 {
-        /*if (BridgeMod.CONFIG.hidden()) SDLVideo.SDL_HideWindow(window(mc));
-        *///?} else {
-        if (BridgeMod.CONFIG.hidden()) GLFW.glfwHideWindow(window(mc));
         //?}
     }
 

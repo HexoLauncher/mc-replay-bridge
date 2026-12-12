@@ -104,6 +104,38 @@ final class Shaders {
         return true;
     }
 
+    static void validatePack(String name) {
+        if (name == null) return;
+        for (var pack : packs()) {
+            if (name.equals(pack.getAsString())) return;
+        }
+        throw new IllegalArgumentException("unknown shader_pack: " + name);
+    }
+
+    static boolean applySettings(String name, Boolean fog, Boolean enabled) {
+        if (selectPack(name, fog, enabled)) return true;
+        // Fog options first, so switching shaders on loads them in the same reload.
+        boolean reloaded = fog != null && setFog(fog) && inUse();
+        if (enabled != null) reloaded |= setEnabled(enabled);
+        return reloaded;
+    }
+
+    /** Apply a pack change and any accompanying options in one Iris reload. */
+    private static boolean selectPack(String name, Boolean fog, Boolean enabled) {
+        if (name == null) return false;
+        String previous = packName();
+        if (name.equals(previous)) return false;
+        if (previous != null) migrateFogBackup(previous);
+        Object config = staticCall("getIrisConfig");
+        call(config, "setShaderPackName", name);
+        if (fog != null) updateFogOptions(fog);
+        if (enabled != null) call(config, "setShadersEnabled", enabled);
+        call(config, "save");
+        staticCall("reload");
+        BridgeMod.LOG.info("Selected shader pack {}", name);
+        return true;
+    }
+
     /** True when the pack's options file currently removes fog. */
     static boolean fogRemoved() {
         Path options = optionsFile();
@@ -117,25 +149,7 @@ final class Shaders {
      * when the options changed.
      */
     static boolean setFog(boolean fog) {
-        Path options = optionsFile();
-        if (options == null || fogRemoved() == !fog) return false;
-        Properties values = read(options);
-        Path saved = FabricLoader.getInstance().getConfigDir().resolve("mc_replay_bridge_shader_fog.properties");
-        if (!fog) {
-            Properties before = new Properties();
-            for (String key : NO_FOG.keySet()) {
-                if (values.containsKey(key)) before.setProperty(key, values.getProperty(key));
-            }
-            write(saved, before);
-            values.putAll(NO_FOG);
-        } else {
-            Properties before = Files.isRegularFile(saved) ? read(saved) : new Properties();
-            for (String key : NO_FOG.keySet()) {
-                if (before.containsKey(key)) values.setProperty(key, before.getProperty(key));
-                else values.remove(key);
-            }
-        }
-        write(options, values);
+        if (!updateFogOptions(fog)) return false;
         if (inUse()) {
             try {
                 staticCall("reload");
@@ -143,14 +157,59 @@ final class Shaders {
                 BridgeMod.LOG.warn("Iris could not reload the shader pack", e);
             }
         }
+        return true;
+    }
+
+    private static boolean updateFogOptions(boolean fog) {
+        Path options = optionsFile();
+        if (options == null || fogRemoved() == !fog) return false;
+        Properties values = read(options);
+        String pack = packName();
+        Properties backup = migrateFogBackup(pack);
+        for (String key : NO_FOG.keySet()) {
+            String backupKey = pack + "/" + key;
+            if (fog) {
+                String original = (String) backup.remove(backupKey);
+                if (original == null) values.remove(key);
+                else values.setProperty(key, original);
+            } else {
+                String original = values.getProperty(key);
+                if (original != null) backup.setProperty(backupKey, original);
+                else backup.remove(backupKey);
+                values.setProperty(key, NO_FOG.get(key));
+            }
+        }
+        if (!fog || Files.exists(fogBackupFile())) write(fogBackupFile(), backup);
+        write(options, values);
         BridgeMod.LOG.info("Shader fog {}", fog ? "restored" : "removed");
         return true;
+    }
+
+    private static Path fogBackupFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("mc_replay_bridge_shader_fog.properties");
+    }
+
+    /** Old bridge versions stored one backup, for the currently selected pack. */
+    private static Properties migrateFogBackup(String pack) {
+        Path saved = fogBackupFile();
+        Properties backup = read(saved);
+        boolean changed = false;
+        for (String key : NO_FOG.keySet()) {
+            String original = (String) backup.remove(key);
+            if (original != null) {
+                backup.setProperty(pack + "/" + key, original);
+                changed = true;
+            }
+        }
+        if (changed) write(saved, backup);
+        return backup;
     }
 
     static JsonObject status() {
         JsonObject json = new JsonObject();
         json.addProperty("available", available());
         if (!available()) return json;
+        json.addProperty("pack_selection", true);
         json.addProperty("enabled", enabled());
         json.addProperty("in_use", inUse());
         json.addProperty("pack", packName());

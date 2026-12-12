@@ -14,7 +14,9 @@ import java.util.Properties;
 /** Starts the localhost control server; everything else runs on demand. */
 public final class BridgeMod implements ClientModInitializer {
     public static final Logger LOG = LoggerFactory.getLogger("mc_replay_bridge");
-    static Config CONFIG = new Config(7879, false);
+    private static final class ConfigHolder {
+        private static final Config CONFIG = loadConfig();
+    }
 
     /**
      * {@code config/mc_replay_bridge.properties}: {@code port}, {@code hidden}.
@@ -25,6 +27,14 @@ public final class BridgeMod implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        new BridgeServer(ConfigHolder.CONFIG.port()).start();
+    }
+
+    public static boolean hidden() {
+        return ConfigHolder.CONFIG.hidden();
+    }
+
+    private static Config loadConfig() {
         Properties properties = new Properties();
         Path file = FabricLoader.getInstance().getConfigDir().resolve("mc_replay_bridge.properties");
         if (Files.isRegularFile(file)) {
@@ -36,8 +46,7 @@ public final class BridgeMod implements ClientModInitializer {
         }
         String port = firstNonBlank(System.getenv("MCREPLAY_BRIDGE_PORT"), properties.getProperty("port"), "7879");
         String hidden = firstNonBlank(System.getenv("MCREPLAY_BRIDGE_HIDDEN"), properties.getProperty("hidden"), "false");
-        CONFIG = new Config(Integer.parseInt(port.trim()), hidden.trim().equals("1") || hidden.trim().equalsIgnoreCase("true"));
-        new BridgeServer(CONFIG.port()).start();
+        return new Config(Integer.parseInt(port.trim()), hidden.trim().equals("1") || hidden.trim().equalsIgnoreCase("true"));
     }
 
     private static String firstNonBlank(String... values) {

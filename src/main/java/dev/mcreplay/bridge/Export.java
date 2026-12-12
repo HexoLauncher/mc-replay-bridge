@@ -20,7 +20,8 @@ public final class Export {
     private volatile boolean cancelled;
     private Runnable beforeFrame;
 
-    public record Request(Path output, int width, int height, int fps, int startMs, int endMs, boolean audio) {
+    public record Request(Path output, int width, int height, int fps, int startMs, int endMs, boolean audio,
+                          String shaderPack, Boolean shaders) {
         static Request parse(JsonObject json) {
             JsonElement output = json == null ? null : json.get("output");
             if (output == null || !output.isJsonPrimitive() || !output.getAsJsonPrimitive().isString()) {
@@ -49,7 +50,12 @@ public final class Export {
             if (audio != null && (!audio.isJsonPrimitive() || !audio.getAsJsonPrimitive().isBoolean())) {
                 throw new IllegalArgumentException("audio must be a boolean");
             }
-            return new Request(path, width, height, fps, start, end, audio != null && audio.getAsBoolean());
+            JsonElement shaders = json.get("shaders");
+            if (shaders != null && (!shaders.isJsonPrimitive() || !shaders.getAsJsonPrimitive().isBoolean())) {
+                throw new IllegalArgumentException("shaders must be a boolean");
+            }
+            return new Request(path, width, height, fps, start, end, audio != null && audio.getAsBoolean(),
+                    FrameRequest.shaderPack(json), shaders == null ? null : shaders.getAsBoolean());
         }
 
         private static int integer(JsonObject json, String key) {

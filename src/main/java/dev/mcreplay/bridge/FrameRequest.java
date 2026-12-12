@@ -7,7 +7,7 @@ import com.google.gson.JsonObject;
 /**
  * One editor preview request: replay time plus a world-space camera, and optional
  * view settings ({@code render_distance} in chunks, {@code fog} false to remove distance fog,
- * {@code shaders} to switch the Iris shader pack on or off).
+ * {@code shaders} to switch Iris on or off, {@code shader_pack} to select a pack).
  */
 record FrameRequest(
         int replayMs,
@@ -21,7 +21,8 @@ record FrameRequest(
         int maxWaitFrames,
         int renderDistance,
         Boolean fog,
-        Boolean shaders) {
+        Boolean shaders,
+        String shaderPack) {
 
     static FrameRequest parse(JsonObject json) {
         JsonArray position = json.getAsJsonArray("position");
@@ -53,7 +54,17 @@ record FrameRequest(
                 // Chunks; 0 keeps the client's current render distance.
                 Math.max(0, integer(json, "render_distance", 0)),
                 flag(json, "fog"),
-                flag(json, "shaders"));
+                flag(json, "shaders"),
+                shaderPack(json));
+    }
+
+    static String shaderPack(JsonObject json) {
+        JsonElement value = json.get("shader_pack");
+        if (value == null || value.isJsonNull()) return null;
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+            throw new IllegalArgumentException("shader_pack must be a string");
+        }
+        return value.getAsString();
     }
 
     private static Boolean flag(JsonObject json, String key) {
