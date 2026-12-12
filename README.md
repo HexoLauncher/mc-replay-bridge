@@ -20,6 +20,9 @@ Gradle runs on Java 25 and fetches the 17/21/25 toolchains itself.
 
 ## HTTP API
 
+- `POST /mask` sets the client block mask. Send `mode` as `blacklist` to hide blocks inside the boxes, `whitelist` to hide blocks outside them, or `off` to restore hidden blocks. Supply optional `boxes` as arrays of `[x1,y1,z1,x2,y2,z2]`. Corners are inclusive and can be supplied in either order. Use a box with identical corners for a single position. Requests with a `positions` field return HTTP 400. The sum of the box volumes, counting overlaps, is capped at 64,000,000 blocks. Larger requests return HTTP 400. The response includes `ok`, `mode`, the number of `boxes`, `volume`, the number of currently `hidden` blocks, and the client-thread diff time in `ms`.
+- `GET /mask` returns `ok`, `available` (always true), `mode`, the normalized `boxes`, and the current `hidden` count. The selection persists when opening another replay. Entity and particle masking are possible follow-up work.
+
 `GET /status` includes `api_version` (currently `1`), the bridge–host HTTP contract version.
 
 ## License

@@ -295,6 +295,7 @@ public final class Bridge {
         }
         if (request.replayMs() >= 0) {
             int target = Math.max(0, Math.min(replay.durationMs(), request.replayMs()));
+            if (target != replay.timeMs()) capture.minFrames = Math.max(capture.minFrames, replay.framesAfterSeek());
             long jumpStarted = System.nanoTime();
             replay.seek(target);
             capture.jumpMs = (System.nanoTime() - jumpStarted) / 1e6;
@@ -354,6 +355,7 @@ public final class Bridge {
                 repairFramebufferSize(mc, request.width(), request.height());
             }
         }
+        capture.maxFrames = Math.max(capture.maxFrames, capture.minFrames);
         if (pending != null) pending.future.completeExceptionally(new IllegalStateException("superseded by a newer frame request"));
         pending = capture;
         DepthCapture.reset();
@@ -364,6 +366,7 @@ public final class Bridge {
     public static void onFrameRendered(Minecraft mc) {
         hideWindowIfConfigured(mc);
         muteMusicOnce(mc);
+        boolean maskReady = Mask.frameReady(mc.level);
         Capture capture = pending;
         if (capture == null) return;
         if (capture.seekStarted != 0) {
@@ -397,6 +400,7 @@ public final class Bridge {
         boolean terrain = mc.levelRenderer.hasRenderedAllChunks();
         //?}
         // Two frames: the first one after a camera move may still use stale culling.
+        if (!maskReady || Mask.waitingForTerrain(terrain)) return;
         boolean settled = capture.frames >= capture.minFrames && sizeMatches
                 && (terrain || !request.waitTerrain() || request.interactive());
         if (!settled && capture.frames < capture.maxFrames) {
@@ -620,7 +624,7 @@ public final class Bridge {
         //?}
     }
 
-    private static <T> T onClient(Supplier<T> task, int timeoutSeconds) throws Exception {
+    static <T> T onClient(Supplier<T> task, int timeoutSeconds) throws Exception {
         Minecraft mc = Minecraft.getInstance();
         if (mc.isSameThread()) return task.get();
         try {

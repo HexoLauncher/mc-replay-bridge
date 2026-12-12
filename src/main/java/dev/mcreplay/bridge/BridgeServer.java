@@ -2,6 +2,7 @@ package dev.mcreplay.bridge;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -101,6 +102,16 @@ final class BridgeServer {
         if (method.equals("OPTIONS")) return new Response(204, "text/plain", new byte[0], new LinkedHashMap<>());
         int query = path.indexOf('?');
         if (query >= 0) path = path.substring(0, query);
+        if (path.equals("/mask")) {
+            if (method.equals("GET")) return Response.json(200, Mask.status());
+            if (method.equals("POST")) {
+                try {
+                    return Response.json(200, Mask.apply(GSON.fromJson(body, JsonObject.class)));
+                } catch (JsonParseException | IllegalArgumentException e) {
+                    return maskError(400, e.getMessage());
+                }
+            }
+        }
         JsonObject request = body.isBlank() ? new JsonObject() : GSON.fromJson(body, JsonObject.class);
         return switch (method + " " + path) {
             case "GET /status" -> Response.json(200, Bridge.status());
@@ -142,6 +153,13 @@ final class BridgeServer {
                 yield Response.json(404, error);
             }
         };
+    }
+
+    private static Response maskError(int status, String message) {
+        JsonObject error = new JsonObject();
+        error.addProperty("ok", false);
+        error.addProperty("error", message);
+        return Response.json(status, error);
     }
 
     private static String readLine(InputStream in) throws IOException {

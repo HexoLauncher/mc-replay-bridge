@@ -1,6 +1,7 @@
 package dev.mcreplay.bridge.replaymod;
 
 import com.google.gson.JsonObject;
+import com.replaymod.replay.FullReplaySender;
 import com.replaymod.replay.ReplayHandler;
 import com.replaymod.replay.ReplayModReplay;
 import com.replaymod.replay.ReplaySender;
@@ -81,6 +82,17 @@ public final class ReplayModBackend implements ReplayBackend {
         } else {
             handler.doJump(ms, true);
         }
+    }
+
+    @Override
+    public boolean seekDone() {
+        ReplayHandler handler = handler();
+        return handler == null || !(handler.getReplaySender() instanceof FullReplaySender full) || !full.isHurrying();
+    }
+
+    @Override
+    public int framesAfterSeek() {
+        return 4;
     }
 
     @Override
