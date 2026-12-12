@@ -24,12 +24,17 @@ public interface ReplayBackend {
     /** Closes any open replay and starts opening this one; the world arrives over the following ticks. */
     void open(Path file) throws Exception;
 
+    /** Leaves the current replay and releases the recording before returning. */
+    void close() throws Exception;
+
     /** The open replay's world and camera are ready. Also keeps playback paused. */
     boolean worldReady();
 
     int timeMs();
 
     int durationMs();
+
+    Export.Plan prepareExport(Export.Request request);
 
     /** Moves the replay to {@code ms}, already clamped to the duration. */
     void seek(int ms);

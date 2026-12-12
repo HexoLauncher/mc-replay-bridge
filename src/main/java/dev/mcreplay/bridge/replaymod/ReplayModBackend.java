@@ -2,26 +2,37 @@ package dev.mcreplay.bridge.replaymod;
 
 import com.google.gson.JsonObject;
 import com.replaymod.replay.FullReplaySender;
+import com.replaymod.replay.QuickReplaySender;
 import com.replaymod.replay.ReplayHandler;
 import com.replaymod.replay.ReplayModReplay;
 import com.replaymod.replay.ReplaySender;
 import com.replaymod.replay.camera.CameraEntity;
 import dev.mcreplay.bridge.BridgeMod;
+import dev.mcreplay.bridge.Export;
 import dev.mcreplay.bridge.ReplayBackend;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.entity.Entity;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
 /** Replay Mod (.mcpr). */
 public final class ReplayModBackend implements ReplayBackend {
     private Method skipInterpolation;
+    private Field quickSenderField;
     /** Quick-mode indexing in progress, and the replay it belongs to. */
     private CompletableFuture<Void> pendingQuick;
     private ReplayHandler pendingQuickHandler;
     private long pendingQuickSince;
+    /** True while VideoRenderer is actively rendering in full mode. */
+    private boolean exportInProgress;
+    /** Quick mode finished indexing during export; activate once export ends. */
+    private ReplayHandler deferredQuickHandler;
+    private CompletableFuture<Void> deferredQuickFuture;
 
     @Override
     public String id() {
@@ -41,11 +52,29 @@ public final class ReplayModBackend implements ReplayBackend {
     @Override
     public void open(Path file) throws Exception {
         ReplayModReplay replay = ReplayModReplay.instance;
-        ReplayHandler handler = replay.getReplayHandler();
-        if (handler != null) handler.endReplay();
+        close();
         // checkModCompat=false: no one is there to click the "Incompatibility detected"
         // dialog, which appears whenever the recording had extra client mods installed.
         replay.startReplay(replay.getCore().files.open(file), false, true);
+    }
+
+    @Override
+    public void close() throws Exception {
+        ReplayHandler handler = handler();
+        if (handler == null) return;
+        // endReplay terminates playback and closes the ReplayFile's ZIP handle synchronously
+        // without waiting for any background QuickReplaySender indexing thread.
+        handler.endReplay();
+        if (pendingQuickHandler == handler) {
+            pendingQuick.completeExceptionally(new IllegalStateException("replay closed while indexing"));
+            pendingQuick = null;
+            pendingQuickHandler = null;
+        }
+        if (deferredQuickHandler == handler) {
+            deferredQuickHandler = null;
+            deferredQuickFuture = null;
+        }
+        exportInProgress = false;
     }
 
     @Override
@@ -66,6 +95,60 @@ public final class ReplayModBackend implements ReplayBackend {
     public int durationMs() {
         ReplayHandler handler = handler();
         return handler == null ? 0 : handler.getReplayDuration();
+    }
+
+    @Override
+    public Export.Plan prepareExport(Export.Request request) {
+        return ReplayModExport.prepare(handler(), request, this);
+    }
+
+    /**
+     * Prepares Replay Mod for native {@code VideoRenderer} export in full mode.
+     * Returns whether quick mode was active beforehand so {@link #endExport} can restore it.
+     */
+    boolean beginExport(ReplayHandler handler) {
+        exportInProgress = true;
+        boolean wasQuick = handler.isQuickMode();
+        if (wasQuick) {
+            // Reset QuickReplaySender to 0 before leaving quick mode so ReplayHandler.setQuickMode(false)
+            // does not replay the full stream up to a late preview timestamp before VideoRenderer rewinds.
+            handler.getReplaySender().sendPacketsTill(0);
+            handler.setQuickMode(false);
+        }
+        return wasQuick;
+    }
+
+    /** Restores quick mode (or activates quick mode if indexing finished during export). */
+    void endExport(ReplayHandler handler, boolean wasQuick) {
+        exportInProgress = false;
+        if (handler() != handler) {
+            if (deferredQuickHandler == handler) {
+                deferredQuickHandler = null;
+                deferredQuickFuture = null;
+            }
+            return;
+        }
+        boolean activateDeferred = deferredQuickHandler == handler;
+        CompletableFuture<Void> deferred = activateDeferred ? deferredQuickFuture : null;
+        if (activateDeferred) {
+            deferredQuickHandler = null;
+            deferredQuickFuture = null;
+        }
+        if (wasQuick || activateDeferred) {
+            try {
+                handler.getReplaySender().setSyncModeAndWait();
+                handler.setQuickMode(true);
+                if (deferred != null) deferred.complete(null);
+            } catch (Throwable t) {
+                if (deferred != null) deferred.completeExceptionally(t);
+                else BridgeMod.LOG.warn("Could not restore quick mode after export", t);
+            }
+        } else {
+            // Keep full mode paused and async so preview seeks / subsequent operations stay responsive.
+            ReplaySender sender = handler.getReplaySender();
+            sender.setAsyncMode(true);
+            sender.setReplaySpeed(0);
+        }
     }
 
     @Override
@@ -125,7 +208,43 @@ public final class ReplayModBackend implements ReplayBackend {
     }
 
     private boolean indexing(ReplayHandler handler) {
-        return !handler.isQuickMode() && pendingQuickHandler == handler && pendingQuick != null && !pendingQuick.isDone();
+        if (handler.isQuickMode()) return false;
+        if (pendingQuickHandler != handler || pendingQuick == null || pendingQuick.isDone()) return false;
+        syncQuickInitFailure(handler);
+        return pendingQuickHandler == handler && pendingQuick != null && !pendingQuick.isDone();
+    }
+
+    /**
+     * ReplayHandler.ensureQuickModeInitialized only invokes its Runnable on success; if the
+     * underlying QuickReplaySender initPromise fails, surface that failure so quick_mode_pending
+     * does not remain stuck true forever.
+     */
+    private void syncQuickInitFailure(ReplayHandler handler) {
+        if (deferredQuickHandler == handler) return;
+        try {
+            if (quickSenderField == null) {
+                quickSenderField = ReplayHandler.class.getDeclaredField("quickReplaySender");
+                quickSenderField.setAccessible(true);
+            }
+            Object sender = quickSenderField.get(handler);
+            if (!(sender instanceof QuickReplaySender quick)) return;
+            Future<Void> promise = quick.getInitializationPromise();
+            if (promise == null || !promise.isDone()) return;
+            try {
+                promise.get();
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                pendingQuick.completeExceptionally(cause);
+                pendingQuick = null;
+                pendingQuickHandler = null;
+            } catch (Exception e) {
+                pendingQuick.completeExceptionally(e);
+                pendingQuick = null;
+                pendingQuickHandler = null;
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // Different Replay Mod layout: rely on normal completion/close handling.
+        }
     }
 
     @Override
@@ -167,6 +286,12 @@ public final class ReplayModBackend implements ReplayBackend {
             try {
                 if (handler() != handler) {
                     done.completeExceptionally(new IllegalStateException("replay closed while indexing"));
+                    return;
+                }
+                if (exportInProgress) {
+                    // Never switch ReplaySender mid-render; endExport will activate quick mode once done.
+                    deferredQuickHandler = handler;
+                    deferredQuickFuture = done;
                     return;
                 }
                 handler.getReplaySender().setSyncModeAndWait();

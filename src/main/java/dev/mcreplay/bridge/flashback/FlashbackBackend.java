@@ -1,16 +1,28 @@
 package dev.mcreplay.bridge.flashback;
 
 import com.moulberry.flashback.Flashback;
+import com.moulberry.flashback.combo_options.AudioCodec;
+import com.moulberry.flashback.combo_options.VideoCodec;
+import com.moulberry.flashback.combo_options.VideoContainer;
+import com.moulberry.flashback.exporting.ExportJob;
+import com.moulberry.flashback.exporting.ExportSettings;
+import com.moulberry.flashback.keyframe.impl.CameraKeyframe;
 import com.moulberry.flashback.keyframe.handler.MinecraftKeyframeHandler;
 import com.moulberry.flashback.playback.ReplayServer;
 import com.moulberry.flashback.state.EditorState;
 import com.moulberry.flashback.state.EditorStateManager;
+import dev.mcreplay.bridge.BridgeMod;
+import dev.mcreplay.bridge.Export;
 import dev.mcreplay.bridge.ReplayBackend;
 import net.minecraft.client.Minecraft;
 import org.joml.Vector3d;
 
 import java.lang.reflect.Field;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.zip.ZipFile;
 
 /**
  * Flashback (.zip recordings). A Flashback replay runs as an integrated server
@@ -26,6 +38,7 @@ public final class FlashbackBackend implements ReplayBackend {
     private static final int MS_PER_TICK = 50;
 
     private Field currentTick;
+    private Path recording;
 
     @Override
     public String id() {
@@ -46,6 +59,21 @@ public final class FlashbackBackend implements ReplayBackend {
     public void open(Path file) {
         // Leaves the current world (another replay included) and starts the replay server.
         Flashback.openReplayWorld(file);
+        recording = file;
+    }
+
+    @Override
+    public void close() {
+        Minecraft mc = Minecraft.getInstance();
+        // The native disconnect waits for the integrated replay server to close its ZIP file system.
+        //? if >=1.21.6 {
+        /*if (mc.level != null) mc.level.disconnect(net.minecraft.network.chat.Component.empty());
+        mc.disconnectWithProgressScreen();
+        *///?} else {
+        if (mc.level != null) mc.level.disconnect();
+        mc.disconnect();
+        //?}
+        recording = null;
     }
 
     @Override
@@ -71,6 +99,86 @@ public final class FlashbackBackend implements ReplayBackend {
     public int durationMs() {
         ReplayServer server = Flashback.getReplayServer();
         return server == null ? 0 : server.getTotalReplayTicks() * MS_PER_TICK;
+    }
+
+    @Override
+    public Export.Plan prepareExport(Export.Request request) {
+        if (Flashback.EXPORT_JOB != null) throw new IllegalArgumentException("Flashback already has an export job");
+        ReplayServer server = Flashback.getReplayServer();
+        EditorState embedded = embeddedState(server);
+        EditorState live = embedded != null ? embedded : EditorStateManager.getCurrent();
+        if (live == null) throw new IllegalArgumentException("the open replay has no camera path");
+        EditorState state = live.copy();
+        long stamp = state.acquireRead();
+        try {
+            boolean hasCamera = state.getCurrentScene(stamp).keyframeTracks.stream()
+                    .anyMatch(track -> track.enabled && track.keyframesByTick.values().stream()
+                            .anyMatch(CameraKeyframe.class::isInstance));
+            if (!hasCamera) throw new IllegalArgumentException("the active Flashback scene has no camera path");
+        } finally {
+            state.release(stamp);
+        }
+        int start = (int) (((long) request.startMs() + MS_PER_TICK - 1) / MS_PER_TICK);
+        int end = (int) (((long) request.endMs() + MS_PER_TICK - 1) / MS_PER_TICK);
+        if (start >= end) throw new IllegalArgumentException("export range covers no Flashback ticks");
+        var player = Minecraft.getInstance().player;
+        if (player == null) throw new IllegalArgumentException("the replay world is still loading");
+        var position = new net.minecraft.world.phys.Vec3(player.getX(), player.getY(), player.getZ());
+        float yaw = player.getYRot();
+        float pitch = player.getXRot();
+        return (output, job) -> {
+            String[] encoders = VideoCodec.H264.getEncoders();
+            if (encoders.length == 0) throw new IllegalStateException("Flashback found no usable H.264 encoder");
+            String encoder = encoders[0];
+            BridgeMod.LOG.info("Flashback export using {}", encoder);
+            ExportSettings settings = new ExportSettings(request.output().getFileName().toString(), state,
+                    position, yaw, pitch, request.width(), request.height(), start, end,
+                    //? if >=26.1 {
+                    /*com.moulberry.flashback.combo_options.ExportProjection.PERSPECTIVE, 1.0f,
+                    *///?}
+                    request.fps(), false,
+                    //? if >=26.2 {
+                    /*false,
+                    *///?}
+                    VideoContainer.MP4, VideoCodec.H264, encoder, 20_000_000, false, false, true,
+                    //? if <26.2 {
+                    request.audio(),
+                    //?}
+                    true, request.audio() ? AudioCodec.AAC : null, output, null);
+            ExportJob nativeJob = new ExportJob(settings);
+            job.onFrame(() -> {
+                if (!nativeJob.isRunning()) return;
+                job.progress(nativeJob.progressCount, nativeJob.progressOutOf);
+                Export.applyMask((int) Math.floor((start + nativeJob.getCurrentTickDouble()) * MS_PER_TICK));
+            });
+            Flashback.EXPORT_JOB = nativeJob;
+            try {
+                nativeJob.run();
+                return !job.cancelled();
+            } finally {
+                Flashback.EXPORT_JOB = null;
+                job.onFrame(null);
+            }
+        };
+    }
+
+    private EditorState embeddedState(ReplayServer server) {
+        if (recording == null) return null;
+        try (ZipFile zip = new ZipFile(recording.toFile())) {
+            var entry = zip.getEntry("editor_states/" + server.getMetadata().replayIdentifier + ".json");
+            if (entry == null) return null;
+            Path temp = Files.createTempFile("mc-replay-export-state", ".json");
+            try (var input = zip.getInputStream(entry)) {
+                Files.copy(input, temp, StandardCopyOption.REPLACE_EXISTING);
+                EditorState state = EditorState.load(temp);
+                if (state == null) throw new IllegalArgumentException("invalid Flashback editor state in recording");
+                return state;
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException("could not read Flashback editor state: " + e.getMessage(), e);
+        }
     }
 
     @Override

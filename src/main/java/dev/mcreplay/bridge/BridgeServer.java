@@ -1,6 +1,7 @@
 package dev.mcreplay.bridge;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 
@@ -16,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Minimal HTTP/1.1 server bound to 127.0.0.1. Mojang's bundled Java runtime may
@@ -34,6 +36,8 @@ import java.util.Map;
  */
 final class BridgeServer {
     private static final Gson GSON = new Gson();
+    private static final Gson WITH_NULLS = new GsonBuilder().serializeNulls().create();
+    private final ReentrantReadWriteLock exportGate = new ReentrantReadWriteLock();
     private final int port;
 
     BridgeServer(int port) {
@@ -102,19 +106,53 @@ final class BridgeServer {
         if (method.equals("OPTIONS")) return new Response(204, "text/plain", new byte[0], new LinkedHashMap<>());
         int query = path.indexOf('?');
         if (query >= 0) path = path.substring(0, query);
+        switch (method + " " + path) {
+            case "GET /export": return Response.json(200, Export.status(), WITH_NULLS);
+            case "POST /export/cancel":
+                Export.cancel();
+                return ok(200);
+            case "POST /export":
+                if (!exportGate.writeLock().tryLock()) return requestError(409, "a replay operation is in progress");
+                try {
+                    if (Export.running()) return requestError(409, "an export is in progress");
+                    Export.start(Export.Request.parse(GSON.fromJson(body, JsonObject.class)));
+                    return ok(202);
+                } catch (JsonParseException | IllegalArgumentException e) {
+                    return requestError(400, e.getMessage());
+                } finally {
+                    exportGate.writeLock().unlock();
+                }
+            case "POST /frame", "POST /open", "POST /close", "POST /quick", "POST /mask":
+                if (!exportGate.readLock().tryLock()) return requestError(409, "an export is in progress");
+                try {
+                    if (Export.running()) return requestError(409, "an export is in progress");
+                    if (path.equals("/close")) return Response.json(200, Bridge.close());
+                    return routeReplay(method, path, body);
+                } finally {
+                    exportGate.readLock().unlock();
+                }
+            default: return routeReplay(method, path, body);
+        }
+    }
+
+    private Response routeReplay(String method, String path, String body) throws Exception {
         if (path.equals("/mask")) {
-            if (method.equals("GET")) return Response.json(200, Mask.status());
+            if (method.equals("GET")) return Response.json(200, Mask.status(), WITH_NULLS);
             if (method.equals("POST")) {
                 try {
                     return Response.json(200, Mask.apply(GSON.fromJson(body, JsonObject.class)));
                 } catch (JsonParseException | IllegalArgumentException e) {
-                    return maskError(400, e.getMessage());
+                    return requestError(400, e.getMessage());
                 }
             }
         }
         JsonObject request = body.isBlank() ? new JsonObject() : GSON.fromJson(body, JsonObject.class);
         return switch (method + " " + path) {
-            case "GET /status" -> Response.json(200, Bridge.status());
+            case "GET /status" -> {
+                JsonObject status = Bridge.status();
+                status.addProperty("export", true);
+                yield Response.json(200, status);
+            }
             case "GET /editor-state" -> Response.json(200, Bridge.editorState());
             case "GET /palette" -> new Response(200, "application/octet-stream", BlockPalette.export(), new LinkedHashMap<>());
             case "POST /open" -> Response.json(200, Bridge.open(request.get("path").getAsString(),
@@ -155,11 +193,17 @@ final class BridgeServer {
         };
     }
 
-    private static Response maskError(int status, String message) {
+    private static Response requestError(int status, String message) {
         JsonObject error = new JsonObject();
         error.addProperty("ok", false);
         error.addProperty("error", message);
         return Response.json(status, error);
+    }
+
+    private static Response ok(int status) {
+        JsonObject json = new JsonObject();
+        json.addProperty("ok", true);
+        return Response.json(status, json);
     }
 
     private static String readLine(InputStream in) throws IOException {
@@ -192,8 +236,12 @@ final class BridgeServer {
 
     private record Response(int status, String contentType, byte[] body, Map<String, String> headers) {
         static Response json(int status, JsonObject value) {
+            return json(status, value, GSON);
+        }
+
+        static Response json(int status, JsonObject value, Gson gson) {
             return new Response(status, "application/json; charset=utf-8",
-                    GSON.toJson(value).getBytes(StandardCharsets.UTF_8), new LinkedHashMap<>());
+                    gson.toJson(value).getBytes(StandardCharsets.UTF_8), new LinkedHashMap<>());
         }
     }
 }

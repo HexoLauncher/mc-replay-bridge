@@ -22,6 +22,9 @@ import org.lwjgl.opengl.GL30;
 
 import java.io.File;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -61,6 +64,8 @@ public final class Bridge {
     /** Set when a replay world was just loaded; its first capture waits for chunk builds. */
     private static boolean freshWorld;
     private static String openPath;
+    private static FileTime openModified;
+    private static long openSize;
     private static boolean configured;
     private static int requestedGlfwWidth;
     private static int requestedGlfwHeight;
@@ -95,6 +100,22 @@ public final class Bridge {
     private static ReplayBackend backend() {
         if (backend == null) backend = ReplayBackend.detect();
         return backend;
+    }
+
+    static Integer maskTime() {
+        ReplayBackend replay = backend();
+        return replay.isOpen() ? replay.timeMs() : null;
+    }
+
+    static Export.Plan prepareExport(Export.Request request) {
+        ReplayBackend replay = backend();
+        if (!replay.isOpen() || Minecraft.getInstance().level == null) {
+            throw new IllegalArgumentException("open a replay with a camera path before exporting");
+        }
+        if (request.endMs() > replay.durationMs()) {
+            throw new IllegalArgumentException("end_ms exceeds the open replay duration");
+        }
+        return replay.prepareExport(request);
     }
 
     // ---------------------------------------------------------------- HTTP side
@@ -168,7 +189,7 @@ public final class Bridge {
     }
 
     /** Opens the replay and, by default, switches to quick mode for instant seeking. */
-    static JsonObject open(String path, boolean quick) throws Exception {
+    static synchronized JsonObject open(String path, boolean quick) throws Exception {
         JsonObject json = open(path);
         if (!quick) return json;
         // Replay Mod's quick mode indexes the whole recording first, which takes minutes
@@ -194,6 +215,7 @@ public final class Bridge {
     private static JsonObject open(String path) throws Exception {
         File file = new File(path).getAbsoluteFile();
         if (!file.isFile()) throw new IllegalArgumentException("recording not found: " + file);
+        BasicFileAttributes attributes = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
         long started = System.nanoTime();
         // The server starts before resource loading ends; opening a replay under the
         // loading overlay fails halfway (and leaves Replay Mod's in-memory file lock held).
@@ -205,11 +227,14 @@ public final class Bridge {
         boolean reused = onClient(() -> {
             configure();
             ReplayBackend replay = backend();
-            if (replay.isOpen() && file.getPath().equals(openPath)) return true;
+            if (replay.isOpen() && file.getPath().equals(openPath)
+                    && attributes.lastModifiedTime().equals(openModified) && attributes.size() == openSize) return true;
             try {
                 openPath = null;
                 replay.open(file.toPath());
                 openPath = file.getPath();
+                openModified = attributes.lastModifiedTime();
+                openSize = attributes.size();
                 freshWorld = true;
             } catch (Exception e) {
                 throw new IllegalStateException(replay.id() + " could not open " + file + ": " + e, e);
@@ -239,6 +264,47 @@ public final class Bridge {
         return json;
     }
 
+    // Serialize replay open and close across their client-thread handoffs.
+    static synchronized JsonObject close() throws Exception {
+        return onClient(() -> {
+            ReplayBackend replay = backend();
+            boolean closed = replay.isOpen();
+            if (closed) {
+                // Flashback renders a saving screen during disconnect. A pending capture must
+                // stop before those frames can be mistaken for replay footage.
+                if (pending != null) {
+                    pending.future.completeExceptionally(new IllegalStateException("replay closed during capture"));
+                    pending = null;
+                    DepthCapture.reset();
+                }
+                try {
+                    replay.close();
+                } catch (Exception e) {
+                    throw new IllegalStateException(replay.id() + " could not close the replay: " + e, e);
+                }
+                Minecraft mc = Minecraft.getInstance();
+                if (replay.isOpen() || mc.level != null) {
+                    throw new IllegalStateException("replay world did not close");
+                }
+                var title = new net.minecraft.client.gui.screens.TitleScreen();
+                //? if >=26.2 {
+                /*mc.gui.setScreen(title);
+                *///?} else {
+                mc.setScreen(title);
+                //?}
+                Mask.setLevel(null);
+            }
+            openPath = null;
+            openModified = null;
+            openSize = 0;
+            freshWorld = false;
+            JsonObject result = new JsonObject();
+            result.addProperty("ok", true);
+            result.addProperty("closed", closed);
+            return result;
+        }, 60);
+    }
+
     static JsonObject quickMode(boolean enabled) throws Exception {
         long started = System.nanoTime();
         CompletableFuture<Void> done = onClient(() -> {
@@ -256,7 +322,7 @@ public final class Bridge {
     }
 
     /** The replay cannot render frames yet; answered with 503 and the reason. */
-    static final class Busy extends Exception {
+    static final class Busy extends RuntimeException {
         Busy(String reason) {
             super(reason);
         }
@@ -366,8 +432,9 @@ public final class Bridge {
     public static void onFrameRendered(Minecraft mc) {
         hideWindowIfConfigured(mc);
         muteMusicOnce(mc);
-        boolean maskReady = Mask.frameReady(mc.level);
         Capture capture = pending;
+        Mask.updateTime(maskTime());
+        boolean maskReady = Mask.frameReady(mc.level);
         if (capture == null) return;
         if (capture.seekStarted != 0) {
             // Frames before an asynchronous seek lands do not count toward settling.
@@ -395,9 +462,9 @@ public final class Bridge {
                 && sameAspect(target.width, target.height, request.width(), request.height());
         boolean sizeMatches = exactOrInteractiveSize || fallbackSize;
         //? if >=1.21 {
-        /*boolean terrain = mc.levelRenderer.hasRenderedAllSections();
+        /*boolean terrain = mc.level != null && mc.levelRenderer.hasRenderedAllSections();
         *///?} else {
-        boolean terrain = mc.levelRenderer.hasRenderedAllChunks();
+        boolean terrain = mc.level != null && mc.levelRenderer.hasRenderedAllChunks();
         //?}
         // Two frames: the first one after a camera move may still use stale culling.
         if (!maskReady || Mask.waitingForTerrain(terrain)) return;

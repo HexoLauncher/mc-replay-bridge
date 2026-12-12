@@ -2,6 +2,7 @@ package dev.mcreplay.bridge;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -23,6 +24,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 
 /** Owns client-thread mask state and the displaced contents of loaded chunks. */
 public final class Mask {
@@ -30,7 +32,10 @@ public final class Mask {
     private static final BlockState AIR = Blocks.AIR.defaultBlockState();
     private static final Long2ObjectOpenHashMap<MaskedChunk> chunks = new Long2ObjectOpenHashMap<>();
     private static final LongOpenHashSet relight = new LongOpenHashSet();
-    private static Selection selection = new Selection(Mode.OFF, List.of(), 0);
+    private static Schedule schedule = new Schedule(Mode.OFF, List.of(), 0);
+    private static Selection selection = new Selection(Mode.OFF, List.of());
+    private static List<Integer> active = List.of();
+    private static Integer evaluatedTime;
     private static ClientLevel level;
     private static int rebuildFrames;
     private static int terrainReadyFrames;
@@ -56,7 +61,27 @@ public final class Mask {
         }
     }
 
-    private record Selection(Mode mode, List<Box> boxes, long volume) {
+    private record Entry(Box box, boolean timed, Long from, Long to) {
+        boolean activeAt(Integer time) {
+            return from == null && to == null
+                    || time != null && (from == null || from <= time) && (to == null || time < to);
+        }
+
+        JsonElement json() {
+            if (!timed) return box.json();
+            JsonObject json = new JsonObject();
+            json.add("box", box.json());
+            if (from == null) json.add("from_ms", JsonNull.INSTANCE);
+            else json.addProperty("from_ms", from);
+            if (to == null) json.add("to_ms", JsonNull.INSTANCE);
+            else json.addProperty("to_ms", to);
+            return json;
+        }
+    }
+
+    private record Schedule(Mode mode, List<Entry> entries, long volume) {}
+
+    private record Selection(Mode mode, List<Box> boxes) {
         boolean isMasked(int x, int y, int z) {
             if (mode == Mode.OFF) return false;
             for (Box box : boxes) {
@@ -94,7 +119,7 @@ public final class Mask {
         JsonObject response() {
             JsonObject json = new JsonObject();
             json.addProperty("ok", true);
-            json.addProperty("mode", mode.name().toLowerCase(Locale.ROOT));
+            json.addProperty("mode", schedule.mode.name().toLowerCase(Locale.ROOT));
             long hidden = 0;
             for (MaskedChunk chunk : chunks.values()) hidden += chunk.states.size();
             json.addProperty("hidden", hidden);
@@ -223,35 +248,74 @@ public final class Mask {
 
     static JsonObject status() throws Exception {
         return Bridge.onClient(() -> {
-            setLevel(Minecraft.getInstance().level);
+            updateTime(Bridge.maskTime());
             JsonObject json = selection.response();
             json.addProperty("available", true);
             JsonArray boxes = new JsonArray();
-            for (Box box : selection.boxes) boxes.add(box.json());
+            for (Entry entry : schedule.entries) boxes.add(entry.json());
             json.add("boxes", boxes);
+            JsonArray indices = new JsonArray();
+            for (int index : active) indices.add(index);
+            json.add("active", indices);
             return json;
         }, 120);
     }
 
     static JsonObject apply(JsonObject request) throws Exception {
-        Selection next = parse(request);
+        Schedule next = parse(request);
         return Bridge.onClient(() -> {
             long start = System.nanoTime();
+            schedule = next;
             setLevel(Minecraft.getInstance().level);
-            if (!selection.equals(next)) {
-                Selection previous = selection;
-                selection = next;
-                for (MaskedChunk chunk : chunks.values()) chunk.apply(previous);
-            }
+            evaluate(Bridge.maskTime());
             JsonObject json = selection.response();
-            json.addProperty("boxes", selection.boxes.size());
-            json.addProperty("volume", selection.volume);
+            json.addProperty("boxes", schedule.entries.size());
+            json.addProperty("volume", schedule.volume);
             json.addProperty("ms", (System.nanoTime() - start) / 1e6);
             return json;
         }, 120);
     }
 
-    private static Selection parse(JsonObject request) {
+    static void updateTime(Integer time) {
+        setLevel(Minecraft.getInstance().level);
+        if (!schedule.entries.isEmpty() && !Objects.equals(time, evaluatedTime)) evaluate(time);
+    }
+
+    private static void evaluate(Integer time) {
+        evaluatedTime = time;
+        List<Integer> indices = new ArrayList<>();
+        List<Box> boxes = new ArrayList<>();
+        for (int i = 0; i < schedule.entries.size(); i++) {
+            Entry entry = schedule.entries.get(i);
+            if (entry.activeAt(time)) {
+                indices.add(i);
+                boxes.add(entry.box);
+            }
+        }
+        active = indices;
+        Mode mode = boxes.isEmpty() ? Mode.OFF : schedule.mode;
+        Selection next = new Selection(mode, mode == Mode.OFF ? List.of() : boxes);
+        if (!selection.equals(next)) {
+            Selection previous = selection;
+            selection = next;
+            for (MaskedChunk chunk : chunks.values()) chunk.apply(previous);
+        }
+    }
+
+    private static Long bound(JsonObject entry, String name) {
+        JsonElement value = entry.get(name);
+        if (value == null || value.isJsonNull()) return null;
+        if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+            try {
+                return value.getAsBigDecimal().longValueExact();
+            } catch (ArithmeticException | NumberFormatException ignored) {
+                // Report the same input error for fractional and out-of-range numbers.
+            }
+        }
+        throw new IllegalArgumentException(name + " must be an integer or null");
+    }
+
+    private static Schedule parse(JsonObject request) {
         JsonElement mode = request == null ? null : request.get("mode");
         if (mode == null || !mode.isJsonPrimitive() || !mode.getAsJsonPrimitive().isString()) {
             throw new IllegalArgumentException("mode must be blacklist, whitelist, or off");
@@ -263,18 +327,25 @@ public final class Mask {
             default -> throw new IllegalArgumentException("mode must be blacklist, whitelist, or off");
         };
         if (request.has("positions")) throw new IllegalArgumentException("use boxes instead of positions");
-        if (!request.has("boxes")) return new Selection(parsed, List.of(), 0);
+        if (!request.has("boxes")) return new Schedule(parsed, List.of(), 0);
         JsonElement input = request.get("boxes");
         if (!input.isJsonArray()) throw new IllegalArgumentException("boxes must be an array");
-        List<Box> boxes = new ArrayList<>();
+        List<Entry> boxes = new ArrayList<>();
         long volume = 0;
         for (JsonElement element : input.getAsJsonArray()) {
-            if (!element.isJsonArray() || element.getAsJsonArray().size() != 6) {
+            JsonObject entry = element.isJsonObject() ? element.getAsJsonObject() : null;
+            JsonElement corners = entry == null ? element : entry.get("box");
+            Long from = entry == null ? null : bound(entry, "from_ms");
+            Long to = entry == null ? null : bound(entry, "to_ms");
+            if (from != null && to != null && from >= to) {
+                throw new IllegalArgumentException("from_ms must be less than to_ms");
+            }
+            if (corners == null || !corners.isJsonArray() || corners.getAsJsonArray().size() != 6) {
                 throw new IllegalArgumentException("each box must contain six integer coordinates");
             }
             int[] p = new int[6];
             for (int i = 0; i < p.length; i++) {
-                JsonElement coordinate = element.getAsJsonArray().get(i);
+                JsonElement coordinate = corners.getAsJsonArray().get(i);
                 if (!coordinate.isJsonPrimitive() || !coordinate.getAsJsonPrimitive().isNumber()) {
                     throw new IllegalArgumentException("box coordinates must be integers");
                 }
@@ -293,9 +364,9 @@ public final class Mask {
                 throw new IllegalArgumentException("total box volume exceeds 64000000 blocks");
             }
             volume += x * y * z;
-            boxes.add(box);
+            boxes.add(new Entry(box, entry != null, from, to));
         }
-        return new Selection(parsed, List.copyOf(boxes), volume);
+        return new Schedule(parsed, List.copyOf(boxes), volume);
     }
 
     public static void setLevel(ClientLevel current) {

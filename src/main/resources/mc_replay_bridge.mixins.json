@@ -3,6 +3,7 @@
   "package": "dev.mcreplay.bridge.mixin",
   "compatibilityLevel": "JAVA_${java}",
   "client": ["MinecraftMixin", "FovMixin", "FogRendererMixin", "EntityRenderDispatcherMixin", "DepthMixin", "DepthProjectionMixin", "DepthReadbackMixin",
-    "MaskChunkCacheMixin", "MaskClientLevelMixin", "MaskLevelChunkMixin", "MaskPacketListenerMixin"],
+    "MaskChunkCacheMixin", "MaskClientLevelMixin", "MaskLevelChunkMixin", "MaskPacketListenerMixin",
+    "ExportGameRendererMixin", "FlashbackExportMixin", "ReplayModExportMixin"],
   "injectors": { "defaultRequire": 1 }
 }
